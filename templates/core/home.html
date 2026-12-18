@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+
+{% block title %}Home &middot; {{ app_name }}{% endblock %}
+{% block heading %}Home{% endblock %}
+
+{% block content %}
+<div class="row g-3 mb-4">
+  <div class="col-sm-6 col-lg-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-muted small text-uppercase">Active downloads</div>
+        <div class="display-6 fw-semibold">{{ active_count }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-sm-6 col-lg-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-muted small text-uppercase">Waiting in queue</div>
+        <div class="display-6 fw-semibold">{{ pending_count }}</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-6">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="text-muted small text-uppercase">Download folder</div>
+        <div class="font-monospace small text-break mt-1">{{ output_directory }}</div>
+        <div class="small text-muted mt-2">
+          Files are always written inside the folders listed in Settings.
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="row g-3 mb-4">
+  <div class="col-sm-6 col-lg-3">
+    <a class="card h-100 text-decoration-none text-reset" href="{% url 'downloader:video' %}">
+      <div class="card-body">
+        <div class="fs-3 text-danger"><i class="bi bi-film"></i></div>
+        <div class="fw-semibold">Download a video</div>
+        <div class="small text-muted">Analyse a URL and pick a format.</div>
+      </div>
+    </a>
+  </div>
+  <div class="col-sm-6 col-lg-3">
+    <a class="card h-100 text-decoration-none text-reset" href="{% url 'downloader:playlist' %}">
+      <div class="card-body">
+        <div class="fs-3 text-danger"><i class="bi bi-collection-play"></i></div>
+        <div class="fw-semibold">Download a playlist</div>
+        <div class="small text-muted">Select individual videos or grab them all.</div>
+      </div>
+    </a>
+  </div>
+  <div class="col-sm-6 col-lg-3">
+    <a class="card h-100 text-decoration-none text-reset" href="{% url 'downloads:queue' %}">
+      <div class="card-body">
+        <div class="fs-3 text-danger"><i class="bi bi-download"></i></div>
+        <div class="fw-semibold">Download queue</div>
+        <div class="small text-muted">Watch live progress and cancel.</div>
+      </div>
+    </a>
+  </div>
+  <div class="col-sm-6 col-lg-3">
+    <a class="card h-100 text-decoration-none text-reset" href="{% url 'history:list' %}">
+      <div class="card-body">
+        <div class="fs-3 text-danger"><i class="bi bi-clock-history"></i></div>
+        <div class="fw-semibold">History</div>
+        <div class="small text-muted">Open, retry or clean up past downloads.</div>
+      </div>
+    </a>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span>Recent activity</span>
+    <a class="btn btn-sm btn-outline-secondary" href="{% url 'downloads:queue' %}">Open queue</a>
+  </div>
+  <div class="card-body">
+    {% if recent_tasks %}
+      <div class="list-group list-group-flush">
+        {% for task in recent_tasks %}
+          <div class="list-group-item bg-transparent px-0 d-flex justify-content-between align-items-center gap-2">
+            <div class="min-w-0">
+              <div class="text-truncate">
+                {% if task.kind == 'playlist' %}{{ task.playlist_title|default:task.title|default:"Playlist" }}
+                {% else %}{{ task.title|default:"Video" }}{% endif %}
+              </div>
+              <div class="small text-muted text-truncate">{{ task.quality }}</div>
+            </div>
+            <div class="text-nowrap">
+              {% if task.status == 'completed' %}
+                <span class="badge text-bg-success">Completed</span>
+              {% elif task.status == 'failed' %}
+                <span class="badge text-bg-danger">Failed</span>
+              {% elif task.status == 'cancelled' %}
+                <span class="badge text-bg-warning">Cancelled</span>
+              {% elif task.status == 'processing' %}
+                <span class="badge text-bg-info">Processing</span>
+              {% elif task.status == 'downloading' %}
+                <span class="badge text-bg-primary">Downloading</span>
+              {% else %}
+                <span class="badge text-bg-secondary">Queued</span>
+              {% endif %}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="text-muted mb-0">No downloads yet. Start with a video or playlist.</p>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

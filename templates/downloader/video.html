@@ -1,0 +1,240 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Video downloader &middot; {{ app_name }}{% endblock %}
+{% block heading %}Download a video{% endblock %}
+
+{% block content %}
+<div class="card mb-3">
+  <div class="card-body">
+    <label class="form-label" for="url-input">YouTube video URL</label>
+    <div class="input-group">
+      <input type="url" class="form-control" id="url-input"
+             placeholder="https://www.youtube.com/watch?v=...">
+      <button class="btn btn-danger" type="button" id="analyze-btn">
+        <i class="bi bi-search"></i> Analyze
+      </button>
+    </div>
+    <div class="setup-hint mt-1">
+      Paste a single video URL (watch, youtu.be, shorts). Playlist links belong on the
+      <a href="{% url 'downloader:playlist' %}">playlist page</a>.
+    </div>
+    <div id="analyze-alert" class="mt-3"></div>
+  </div>
+</div>
+
+<div id="result" class="d-none">
+  <div class="row g-3 mb-3">
+    <div class="col-md-4">
+      <div class="card thumbnail-card">
+        <img id="thumb" alt="">
+      </div>
+    </div>
+    <div class="col-md-8">
+      <div class="card h-100">
+        <div class="card-body">
+          <h2 class="h5" id="video-title"></h2>
+          <div class="text-muted small" id="video-meta"></div>
+          <div id="video-flags" class="mt-2"></div>
+          <p class="small text-muted mt-3 mb-0" id="video-desc"></p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-header">Format &amp; quality</div>
+    <div class="card-body">
+      <div class="btn-group mb-3" role="group" aria-label="Format mode">
+        <input type="radio" class="btn-check" name="format-mode" id="mode-preset" value="preset" checked>
+        <label class="btn btn-outline-secondary" for="mode-preset">Quality preset</label>
+        <input type="radio" class="btn-check" name="format-mode" id="mode-format" value="format">
+        <label class="btn btn-outline-secondary" for="mode-format">Specific format</label>
+      </div>
+
+      <div id="preset-panel">
+        <label class="form-label" for="preset-select">Quality</label>
+        <select class="form-select" id="preset-select">
+          {% for preset in presets %}
+            <option value="{{ preset.key }}" data-label="{{ preset.label }}">{{ preset.label }}</option>
+          {% endfor %}
+        </select>
+        <div class="setup-hint mt-1">
+          Each preset targets an exact quality. If the video does not offer that
+          quality, the download reports it instead of silently using a different one.
+        </div>
+      </div>
+
+      <div id="format-panel" class="d-none">
+        <div id="format-table"></div>
+        <div class="setup-hint mt-1">
+          Formats without audio are merged with an audio track using FFmpeg; pick a
+          specific audio format below when you select a video-only format.
+        </div>
+        <div id="audio-format-panel" class="mt-3 d-none">
+          <label class="form-label" for="audio-format-select">Audio to merge</label>
+          <select class="form-select" id="audio-format-select"></select>
+          <div class="setup-hint mt-1">
+            This video-only format has no audio. The selected audio track is merged
+            into the download with FFmpeg.
+          </div>
+        </div>
+      </div>
+
+      <hr>
+      <label class="form-label" for="output-dir">Output folder</label>
+      <select class="form-select" id="output-dir"></select>
+    </div>
+    <div class="card-footer">
+      <button class="btn btn-danger" type="button" id="download-btn">
+        <i class="bi bi-download"></i> Start download
+      </button>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">Progress</div>
+  <div class="card-body" id="progress-area">
+    <p class="text-muted mb-0">Analyse a video to begin.</p>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{% static 'js/downloader.js' %}"></script>
+<script>
+  (function () {
+    const App = window.App;
+    const D = window.Downloader;
+    const DEFAULT_QUALITY = "{{ default_quality }}";
+
+    const urlInput = document.getElementById('url-input');
+    const analyzeBtn = document.getElementById('analyze-btn');
+    const analyzeAlert = document.getElementById('analyze-alert');
+    const result = document.getElementById('result');
+    const progressArea = document.getElementById('progress-area');
+    const downloadBtn = document.getElementById('download-btn');
+
+    let current = null;
+
+    D.loadOutputDirs(document.getElementById('output-dir'));
+
+    function showAlert(message, type) {
+      analyzeAlert.innerHTML = message
+        ? `<div class="alert alert-${type} py-2 mb-0">${App.escapeHtml(message)}</div>`
+        : '';
+    }
+
+    function busy(button, on, label) {
+      if (on) {
+        button.dataset.original = button.innerHTML;
+        button.disabled = true;
+        button.innerHTML =
+          '<span class="spinner-border spinner-border-sm spinner-inline"></span>' + label;
+      } else {
+        button.disabled = false;
+        button.innerHTML = button.dataset.original || button.innerHTML;
+      }
+    }
+
+    function renderMetadata(data) {
+      document.getElementById('thumb').src = data.thumbnail || '';
+      document.getElementById('video-title').textContent = data.title || 'Untitled';
+      const meta = [];
+      if (data.duration_string) meta.push(data.duration_string);
+      if (data.uploader) meta.push(data.uploader);
+      if (data.view_count) meta.push(data.view_count.toLocaleString() + ' views');
+      document.getElementById('video-meta').textContent = meta.join(' · ');
+      document.getElementById('video-desc').textContent = data.description || '';
+
+      const flags = [];
+      if (data.is_live) flags.push('<span class="badge text-bg-danger">Live</span>');
+      if (data.availability && data.availability !== 'public') {
+        flags.push(`<span class="badge text-bg-warning">${App.escapeHtml(data.availability)}</span>`);
+      }
+      document.getElementById('video-flags').innerHTML = flags.join(' ');
+
+      const presetSelect = document.getElementById('preset-select');
+      presetSelect.innerHTML = D.renderPresets(data.presets, DEFAULT_QUALITY);
+      presetSelect.value = DEFAULT_QUALITY;
+      document.getElementById('format-table').innerHTML = D.renderFormatTable(data.formats);
+      D.initFormatChooser();
+      result.classList.remove('d-none');
+    }
+
+    analyzeBtn.addEventListener('click', async function () {
+      const url = urlInput.value.trim();
+      if (!url) {
+        showAlert('Please paste a YouTube URL first.', 'warning');
+        return;
+      }
+      showAlert('', 'info');
+      busy(analyzeBtn, true, 'Analyzing…');
+      const { data } = await App.api('/api/analyze/', { method: 'POST', data: { url } });
+      busy(analyzeBtn, false);
+      if (!data || !data.ok) {
+        result.classList.add('d-none');
+        showAlert((data && data.error) || 'Could not analyse that URL.', 'danger');
+        return;
+      }
+      if (data.type !== 'video') {
+        result.classList.add('d-none');
+        showAlert('That looks like a playlist. Please use the playlist page.', 'warning');
+        return;
+      }
+      current = data;
+      renderMetadata(data);
+    });
+
+    function renderTask(task) {
+      progressArea.innerHTML = App.renderTaskCard(task, { cancelable: true });
+    }
+
+    downloadBtn.addEventListener('click', async function () {
+      if (!current) {
+        showAlert('Analyse a video before starting a download.', 'warning');
+        return;
+      }
+      let payload;
+      try {
+        payload = D.buildFormatPayload({
+          kind: 'video',
+          url: current.webpage_url,
+          output_dir: document.getElementById('output-dir').value,
+          title: current.title,
+        });
+      } catch (err) {
+        showAlert(err.message, 'warning');
+        return;
+      }
+
+      busy(downloadBtn, true, 'Starting…');
+      const { data } = await App.api('/api/downloads/', { method: 'POST', data: payload });
+      busy(downloadBtn, false);
+      if (!data || !data.ok) {
+        progressArea.innerHTML = `<div class="alert alert-danger mb-0">${App.escapeHtml(
+          (data && data.error) || 'Could not start the download.'
+        )}</div>`;
+        return;
+      }
+      showAlert('', 'info');
+      renderTask(data.task);
+      App.pollTask(data.task.task_id, {
+        onUpdate: renderTask,
+        onFinish: renderTask,
+        onError: function (message) {
+          showAlert('Stopped tracking this download: ' + message, 'warning');
+        },
+      });
+    });
+
+    progressArea.addEventListener('click', async function (event) {
+      const button = event.target.closest('.cancel-task');
+      if (!button) return;
+      button.disabled = true;
+      await D.cancelTask(button.dataset.taskId);
+    });
+  })();
+</script>
+{% endblock %}

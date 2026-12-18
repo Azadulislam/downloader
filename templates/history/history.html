@@ -1,0 +1,206 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}History &middot; {{ app_name }}{% endblock %}
+{% block heading %}Download history{% endblock %}
+
+{% block content %}
+<ul class="nav nav-pills mb-3">
+  {% for key in filters %}
+    <li class="nav-item">
+      <a class="nav-link {% if key == active_filter %}active{% endif %}"
+         href="?status={{ key }}">
+        {% if key == 'all' %}All{% else %}{{ key|capfirst }}{% endif %}
+        <span class="badge text-bg-secondary ms-1">
+          {% if key == 'all' %}{{ counts.all }}
+          {% elif key == 'completed' %}{{ counts.completed }}
+          {% elif key == 'failed' %}{{ counts.failed }}
+          {% else %}{{ counts.cancelled }}{% endif %}
+        </span>
+      </a>
+    </li>
+  {% endfor %}
+</ul>
+
+<div id="history-alert"></div>
+
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-hover align-middle mb-0">
+      <thead>
+        <tr>
+          <th>Title</th>
+          <th>Type</th>
+          <th>Format</th>
+          <th>Status</th>
+          <th>Date</th>
+          <th>Size</th>
+          <th class="text-end">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for record in records %}
+          <tr data-pk="{{ record.pk }}">
+            <td style="max-width:320px">
+              <div class="text-truncate">{{ record.title|default:record.url }}</div>
+              {% if record.playlist_title %}
+                <div class="small text-muted text-truncate">Playlist: {{ record.playlist_title }}</div>
+              {% endif %}
+              {% if record.output_directory %}
+                <div class="small text-muted text-truncate" title="{{ record.output_directory }}">
+                  <i class="bi bi-folder"></i> {{ record.output_directory }}
+                </div>
+              {% endif %}
+              {% if record.error_message %}
+                <div class="small text-danger text-truncate" title="{{ record.error_message }}">
+                  {{ record.error_message }}
+                </div>
+              {% endif %}
+            </td>
+            <td>
+              {% if record.kind == 'playlist' %}
+                <span class="badge text-bg-info">Playlist</span>
+              {% else %}
+                <span class="badge text-bg-secondary">Video</span>
+              {% endif %}
+            </td>
+            <td class="small">
+              <div>{{ record.quality|default:"—" }}</div>
+              <div class="text-muted font-monospace" style="font-size:.72rem">
+                {{ record.format_selector }}
+              </div>
+            </td>
+            <td>
+              {% if record.status == 'completed' %}
+                <span class="badge text-bg-success">Completed</span>
+              {% elif record.status == 'failed' %}
+                <span class="badge text-bg-danger">Failed</span>
+              {% elif record.status == 'cancelled' %}
+                <span class="badge text-bg-warning">Cancelled</span>
+              {% elif record.status == 'processing' %}
+                <span class="badge text-bg-info">Processing</span>
+              {% elif record.status == 'downloading' %}
+                <span class="badge text-bg-primary">Downloading</span>
+              {% else %}
+                <span class="badge text-bg-secondary">Queued</span>
+              {% endif %}
+            </td>
+            <td class="small text-nowrap">{{ record.created_at|date:"Y-m-d H:i" }}</td>
+            <td class="small text-nowrap">
+              {% if record.kind == 'playlist' %}
+                {{ record.completed_videos }}/{{ record.total_videos }}
+              {% else %}
+                {{ record.filesize_display|default:"—" }}
+              {% endif %}
+            </td>
+            <td class="text-end text-nowrap">
+              {% if record.kind == 'video' and record.output_path %}
+                <button class="btn btn-sm btn-outline-secondary" type="button" data-action="open-file"
+                        data-pk="{{ record.pk }}" title="Open file">
+                  <i class="bi bi-file-earmark-arrow-up"></i>
+                </button>
+              {% endif %}
+              {% if record.output_path or record.output_directory %}
+                <button class="btn btn-sm btn-outline-secondary" type="button" data-action="open-directory"
+                        data-pk="{{ record.pk }}" title="Open folder">
+                  <i class="bi bi-folder2-open"></i>
+                </button>
+              {% endif %}
+              {% if record.status == 'failed' or record.status == 'cancelled' %}
+                <button class="btn btn-sm btn-outline-primary" type="button" data-action="retry"
+                        data-pk="{{ record.pk }}" title="Retry">
+                  <i class="bi bi-arrow-repeat"></i>
+                </button>
+              {% endif %}
+              <button class="btn btn-sm btn-outline-danger" type="button" data-action="delete"
+                      data-pk="{{ record.pk }}"
+                      data-video="{% if record.kind == 'video' and record.output_path %}1{% else %}0{% endif %}"
+                      title="Delete record">
+                <i class="bi bi-trash"></i>
+              </button>
+            </td>
+          </tr>
+        {% empty %}
+          <tr>
+            <td colspan="7" class="text-muted text-center py-4">No download records found.</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const App = window.App;
+    const alertBox = document.getElementById('history-alert');
+
+    function showAlert(message, type) {
+      alertBox.innerHTML = `
+        <div class="alert alert-${type} alert-dismissible fade show py-2" role="alert">
+          ${App.escapeHtml(message)}
+          <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+        </div>`;
+    }
+
+    document.addEventListener('click', async function (event) {
+      const button = event.target.closest('[data-action]');
+      if (!button) return;
+      const pk = button.dataset.pk;
+      const action = button.dataset.action;
+
+      if (action === 'open-file' || action === 'open-directory') {
+        const suffix = action === 'open-file' ? 'open-file' : 'open-directory';
+        button.disabled = true;
+        const { data } = await App.api(`/history/${pk}/${suffix}/`, { method: 'POST' });
+        button.disabled = false;
+        if (!data || !data.ok) {
+          showAlert((data && data.error) || 'Could not open that location.', 'danger');
+        }
+        return;
+      }
+
+      if (action === 'retry') {
+        button.disabled = true;
+        const { data } = await App.api(`/history/${pk}/retry/`, { method: 'POST' });
+        button.disabled = false;
+        if (!data || !data.ok) {
+          showAlert((data && data.error) || 'Could not retry this download.', 'danger');
+          return;
+        }
+        showAlert('Retry queued. Track it on the download queue page.', 'success');
+        return;
+      }
+
+      if (action === 'delete') {
+        if (!window.confirm('Delete this history record?')) return;
+        let deleteFiles = false;
+        if (button.dataset.video === '1') {
+          deleteFiles = window.confirm(
+            'Also delete the downloaded file from disk? Choose Cancel to keep the file.'
+          );
+        }
+        button.disabled = true;
+        const { data } = await App.api(`/history/${pk}/delete/`, {
+          method: 'POST',
+          data: { delete_files: deleteFiles },
+        });
+        button.disabled = false;
+        if (!data || !data.ok) {
+          showAlert((data && data.error) || 'Could not delete this record.', 'danger');
+          return;
+        }
+        const row = button.closest('tr');
+        if (row) row.remove();
+        let message = 'Record deleted.';
+        if (deleteFiles && data.file_deleted) message = 'Record and file deleted.';
+        else if (deleteFiles) message = 'Record deleted; the file was kept.';
+        if (data.note) message += ' ' + data.note;
+        showAlert(message, 'success');
+      }
+    });
+  })();
+</script>
+{% endblock %}

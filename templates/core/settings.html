@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+
+{% block title %}Settings &middot; {{ app_name }}{% endblock %}
+{% block heading %}Settings{% endblock %}
+
+{% block content %}
+<div class="row g-3">
+  <div class="col-lg-7">
+    <div class="card">
+      <div class="card-header">Download preferences</div>
+      <div class="card-body">
+        <form method="post" action="{% url 'core:settings_save' %}">
+          {% csrf_token %}
+
+          <div class="mb-3">
+            <label class="form-label" for="output_directory">Output directory</label>
+            <input
+              type="text"
+              class="form-control font-monospace"
+              id="output_directory"
+              name="output_directory"
+              value="{{ setting.output_directory }}"
+              required>
+            <div class="setup-hint mt-1">
+              Must be an absolute path inside an allowed download root. Creating a new
+              folder here works as long as it stays inside that root.
+            </div>
+          </div>
+
+          <div class="mb-3">
+            <label class="form-label" for="default_quality">Default quality</label>
+            <select class="form-select" id="default_quality" name="default_quality">
+              {% for preset in presets %}
+                <option value="{{ preset.key }}" {% if preset.key == setting.default_quality %}selected{% endif %}>
+                  {{ preset.label }}
+                </option>
+              {% endfor %}
+            </select>
+            <div class="setup-hint mt-1">Pre-selected quality on the downloader pages.</div>
+          </div>
+
+          <div class="mb-3">
+            <label class="form-label" for="max_concurrent">Simultaneous downloads</label>
+            <input
+              type="number"
+              class="form-control"
+              id="max_concurrent"
+              name="max_concurrent"
+              min="1"
+              max="4"
+              value="{{ setting.max_concurrent }}">
+            <div class="setup-hint mt-1">
+              The default of 1 downloads a single video at a time. Between 1 and 4.
+            </div>
+          </div>
+
+          <div class="mb-3">
+            <label class="form-label" for="ffmpeg_path">FFmpeg path (optional)</label>
+            <input
+              type="text"
+              class="form-control font-monospace"
+              id="ffmpeg_path"
+              name="ffmpeg_path"
+              value="{{ setting.ffmpeg_path }}"
+              placeholder="C:\ffmpeg\bin\ffmpeg.exe">
+            <div class="setup-hint mt-1">
+              Leave empty to use FFmpeg from PATH. Set this when FFmpeg is installed
+              somewhere unusual and merging fails.
+            </div>
+          </div>
+
+          <button type="submit" class="btn btn-danger">
+            <i class="bi bi-save"></i> Save settings
+          </button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-5">
+    <div class="card">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span>Detected tools</span>
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="refresh-tools">
+          <i class="bi bi-arrow-clockwise"></i> Refresh
+        </button>
+      </div>
+      <div class="card-body" id="tools-panel">
+        <div class="d-flex justify-content-between align-items-center py-2 border-bottom border-secondary-subtle">
+          <span>yt-dlp</span>
+          <span class="badge {% if environment.yt_dlp.available %}text-bg-success{% else %}text-bg-danger{% endif %}">
+            {% if environment.yt_dlp.available %}{{ environment.yt_dlp.version|default:"ready" }}{% else %}missing{% endif %}
+          </span>
+        </div>
+        <div class="d-flex justify-content-between align-items-center py-2 border-bottom border-secondary-subtle">
+          <span>FFmpeg</span>
+          <span class="badge {% if environment.ffmpeg.available %}text-bg-success{% else %}text-bg-secondary{% endif %}">
+            {% if environment.ffmpeg.available %}{{ environment.ffmpeg.version|default:"ready" }}{% else %}missing{% endif %}
+          </span>
+        </div>
+        <div class="d-flex justify-content-between align-items-center py-2">
+          <span>JavaScript runtime</span>
+          <span class="badge {% if environment.js_runtime.available %}text-bg-success{% else %}text-bg-secondary{% endif %}">
+            {% if environment.js_runtime.available %}{{ environment.js_runtime.version|default:"ready" }}{% else %}missing{% endif %}
+          </span>
+        </div>
+        <div class="setup-hint mt-2">
+          {{ environment.ffmpeg.detail }}
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const button = document.getElementById('refresh-tools');
+    if (!button) return;
+    button.addEventListener('click', async function () {
+      button.disabled = true;
+      const original = button.innerHTML;
+      button.innerHTML = '<span class="spinner-border spinner-border-sm spinner-inline"></span>Checking…';
+      const { data } = await window.App.api('/api/environment/?refresh=1');
+      button.disabled = false;
+      button.innerHTML = original;
+      if (data && data.ffmpeg) {
+        window.location.reload();
+      }
+    });
+  })();
+</script>
+{% endblock %}

@@ -1,0 +1,349 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Playlist downloader &middot; {{ app_name }}{% endblock %}
+{% block heading %}Download a playlist{% endblock %}
+
+{% block content %}
+<div class="card mb-3">
+  <div class="card-body">
+    <label class="form-label" for="url-input">YouTube playlist URL</label>
+    <div class="input-group">
+      <input type="url" class="form-control" id="url-input"
+             placeholder="https://www.youtube.com/playlist?list=...">
+      <button class="btn btn-danger" type="button" id="analyze-btn">
+        <i class="bi bi-search"></i> Analyze
+      </button>
+    </div>
+    <div class="setup-hint mt-1">
+      Playlists load a lightweight listing (title, duration and thumbnail) so
+      very large playlists stay fast.
+    </div>
+    <div id="analyze-alert" class="mt-3"></div>
+  </div>
+</div>
+
+<div id="result" class="d-none">
+  <div class="card mb-3">
+    <div class="card-body">
+      <h2 class="h5 mb-1" id="playlist-title"></h2>
+      <div class="text-muted small" id="playlist-meta"></div>
+      <div id="playlist-flags" class="mt-2"></div>
+    </div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+      <span>Videos</span>
+      <div class="d-flex align-items-center gap-2">
+        <span class="badge text-bg-secondary" id="selected-count">0 selected</span>
+        <button class="btn btn-sm btn-outline-secondary" type="button" id="select-all">Select all</button>
+        <button class="btn btn-sm btn-outline-secondary" type="button" id="deselect-all">Deselect all</button>
+      </div>
+    </div>
+    <div class="card-body" id="items" style="max-height:420px;overflow:auto"></div>
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-header">Format &amp; quality</div>
+    <div class="card-body">
+      <div class="row g-3">
+        <div class="col-md-6">
+          <label class="form-label" for="preset-select">Quality</label>
+          <select class="form-select" id="preset-select">
+            {% for preset in presets %}
+              <option value="{{ preset.key }}" data-label="{{ preset.label }}">{{ preset.label }}</option>
+            {% endfor %}
+          </select>
+          <div class="setup-hint mt-1">
+            A single quality preset is applied to every video. Each preset targets an
+            exact quality, so videos without it are reported rather than silently
+            downloaded at a different quality.
+          </div>
+        </div>
+        <div class="col-md-6">
+          <label class="form-label" for="output-dir">Output folder</label>
+          <select class="form-select" id="output-dir"></select>
+          <div class="setup-hint mt-2" id="destination-preview">
+            Analyse a playlist to see where its videos will be saved.
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-footer d-flex flex-wrap gap-2">
+      <button class="btn btn-danger" type="button" id="download-selected">
+        <i class="bi bi-download"></i> Download selected
+      </button>
+      <button class="btn btn-outline-danger" type="button" id="download-all">
+        <i class="bi bi-collection-play"></i> Download entire playlist
+      </button>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">Progress</div>
+  <div class="card-body" id="progress-area">
+    <p class="text-muted mb-0">Analyse a playlist to begin.</p>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{% static 'js/downloader.js' %}"></script>
+<script>
+  (function () {
+    const App = window.App;
+    const D = window.Downloader;
+    const DEFAULT_QUALITY = "{{ default_quality }}";
+
+    const urlInput = document.getElementById('url-input');
+    const analyzeBtn = document.getElementById('analyze-btn');
+    const analyzeAlert = document.getElementById('analyze-alert');
+    const result = document.getElementById('result');
+    const itemsContainer = document.getElementById('items');
+    const selectedCount = document.getElementById('selected-count');
+    const progressArea = document.getElementById('progress-area');
+    const downloadSelectedBtn = document.getElementById('download-selected');
+    const downloadAllBtn = document.getElementById('download-all');
+    const outputDirSelect = document.getElementById('output-dir');
+    const destinationPreview = document.getElementById('destination-preview');
+
+    let current = null;
+
+    D.loadOutputDirs(outputDirSelect).then(updateDestination);
+    document.getElementById('preset-select').value = DEFAULT_QUALITY;
+
+    // Join the selected output folder with the playlist folder name using the
+    // platform's separator so the preview matches the real destination.
+    function joinPath(dir, name) {
+      if (!dir) return name;
+      const sep = dir.indexOf('\\') !== -1 ? '\\' : '/';
+      return dir.replace(/[\\/]+$/, '') + sep + name;
+    }
+
+    function updateDestination() {
+      if (!current || !current.suggested_folder) {
+        destinationPreview.innerHTML =
+          '<span class="text-muted">Analyse a playlist to see where its videos will be saved.</span>';
+        return;
+      }
+      const folderName = current.suggested_folder;
+      const full = joinPath(outputDirSelect.value, folderName);
+      destinationPreview.innerHTML =
+        'Each playlist is saved in its own folder:' +
+        '<div>Folder name: <code>' + App.escapeHtml(folderName) + '</code></div>' +
+        '<div class="text-break">Destination: <code>' + App.escapeHtml(full) + '</code></div>' +
+        '<div class="text-muted">A numbered suffix (e.g. &ldquo;' +
+        App.escapeHtml(folderName) +
+        ' (2)&rdquo;) is added automatically if that folder already exists.</div>';
+    }
+
+    outputDirSelect.addEventListener('change', updateDestination);
+
+    function showAlert(message, type) {
+      analyzeAlert.innerHTML = message
+        ? `<div class="alert alert-${type} py-2 mb-0">${App.escapeHtml(message)}</div>`
+        : '';
+    }
+
+    function busy(button, on, label) {
+      if (on) {
+        button.dataset.original = button.innerHTML;
+        button.disabled = true;
+        button.innerHTML =
+          '<span class="spinner-border spinner-border-sm spinner-inline"></span>' + label;
+      } else {
+        button.disabled = false;
+        button.innerHTML = button.dataset.original || button.innerHTML;
+      }
+    }
+
+    function updateSelectedCount() {
+      const checked = itemsContainer.querySelectorAll('input.item-check:checked').length;
+      selectedCount.textContent = checked + ' selected';
+    }
+
+    function renderItems(entries) {
+      itemsContainer.innerHTML = entries
+        .map((entry) => {
+          const disabled = entry.available ? '' : ' disabled';
+          const thumb = entry.thumbnail
+            ? `<img src="${App.escapeHtml(entry.thumbnail)}" alt="">`
+            : '<div class="playlist-thumb-placeholder"></div>';
+          return `<label class="playlist-item">
+            <input class="form-check-input mt-0 item-check" type="checkbox"${disabled}
+                   value="${App.escapeHtml(entry.url || '')}"
+                   data-id="${App.escapeHtml(entry.id || '')}"
+                   data-title="${App.escapeHtml(entry.title || '')}">
+            ${thumb}
+            <span class="flex-grow-1 min-w-0">
+              <span class="title d-block text-truncate">${App.escapeHtml(entry.title || 'Untitled')}</span>
+              <span class="meta">${App.escapeHtml(entry.duration_string || '')}${
+            entry.available ? '' : ' · unavailable'
+          }</span>
+            </span>
+          </label>`;
+        })
+        .join('');
+      updateSelectedCount();
+    }
+
+    analyzeBtn.addEventListener('click', async function () {
+      const url = urlInput.value.trim();
+      if (!url) {
+        showAlert('Please paste a playlist URL first.', 'warning');
+        return;
+      }
+      showAlert('', 'info');
+      busy(analyzeBtn, true, 'Analyzing…');
+      const { data } = await App.api('/api/analyze/', { method: 'POST', data: { url } });
+      busy(analyzeBtn, false);
+      if (!data || !data.ok) {
+        result.classList.add('d-none');
+        showAlert((data && data.error) || 'Could not analyse that URL.', 'danger');
+        return;
+      }
+      if (data.type !== 'playlist') {
+        result.classList.add('d-none');
+        showAlert('That looks like a single video. Please use the video page.', 'warning');
+        return;
+      }
+      current = data;
+      document.getElementById('playlist-title').textContent = data.title || 'Playlist';
+      const meta = [];
+      meta.push((data.video_count || data.loaded_count || 0) + ' videos');
+      if (data.uploader) meta.push(data.uploader);
+      document.getElementById('playlist-meta').textContent = meta.join(' · ');
+
+      const flags = [];
+      if (data.truncated) {
+        flags.push(
+          '<span class="badge text-bg-info">Listing first ' +
+            (data.loaded_count || 0) +
+            ' videos</span>'
+        );
+      }
+      document.getElementById('playlist-flags').innerHTML = flags.join(' ');
+      renderItems(data.entries || []);
+      result.classList.remove('d-none');
+      updateDestination();
+    });
+
+    itemsContainer.addEventListener('change', function (event) {
+      if (event.target.classList.contains('item-check')) updateSelectedCount();
+    });
+
+    document.getElementById('select-all').addEventListener('click', function () {
+      itemsContainer
+        .querySelectorAll('input.item-check:not(:disabled)')
+        .forEach((box) => (box.checked = true));
+      updateSelectedCount();
+    });
+    document.getElementById('deselect-all').addEventListener('click', function () {
+      itemsContainer.querySelectorAll('input.item-check').forEach((box) => (box.checked = false));
+      updateSelectedCount();
+    });
+
+    function renderTask(task) {
+      progressArea.innerHTML = App.renderTaskCard(task, { cancelable: true });
+      // Offer to open the playlist folder once the task has finished.
+      if (['completed', 'failed', 'cancelled'].includes(task.status) && task.output_path) {
+        const body = progressArea.querySelector('.card .card-body');
+        if (body) {
+          const row = document.createElement('div');
+          row.className = 'mt-2';
+          row.innerHTML =
+            '<button type="button" class="btn btn-sm btn-outline-secondary open-folder" data-task-id="' +
+            App.escapeHtml(task.task_id) +
+            '"><i class="bi bi-folder2-open"></i> Open playlist folder</button>' +
+            '<div class="small text-muted mt-1 text-break">Saved to: ' +
+            App.escapeHtml(task.output_path) +
+            '</div>';
+          body.appendChild(row);
+        }
+      }
+    }
+
+    function collectSelected() {
+      return Array.from(itemsContainer.querySelectorAll('input.item-check:checked')).map((box) => ({
+        url: box.value,
+        id: box.dataset.id,
+        title: box.dataset.title,
+      }));
+    }
+
+    async function startDownload(videos, button) {
+      if (!current) return;
+      let payload;
+      try {
+        payload = D.buildFormatPayload({
+          kind: 'playlist',
+          url: current.webpage_url,
+          output_dir: document.getElementById('output-dir').value,
+          playlist_title: current.title,
+        });
+      } catch (err) {
+        showAlert(err.message, 'warning');
+        return;
+      }
+      if (videos && videos.length) {
+        payload.videos = videos;
+      }
+
+      busy(button, true, 'Starting…');
+      const { data } = await App.api('/api/downloads/', { method: 'POST', data: payload });
+      busy(button, false);
+      if (!data || !data.ok) {
+        progressArea.innerHTML = `<div class="alert alert-danger mb-0">${App.escapeHtml(
+          (data && data.error) || 'Could not start the download.'
+        )}</div>`;
+        return;
+      }
+      showAlert('', 'info');
+      renderTask(data.task);
+      App.pollTask(data.task.task_id, {
+        onUpdate: renderTask,
+        onFinish: renderTask,
+        onError: function (message) {
+          showAlert('Stopped tracking this download: ' + message, 'warning');
+        },
+      });
+    }
+
+    downloadSelectedBtn.addEventListener('click', function () {
+      const videos = collectSelected();
+      if (!videos.length) {
+        showAlert('Select at least one video, or use "Download entire playlist".', 'warning');
+        return;
+      }
+      startDownload(videos, downloadSelectedBtn);
+    });
+
+    downloadAllBtn.addEventListener('click', function () {
+      startDownload(null, downloadAllBtn);
+    });
+
+    progressArea.addEventListener('click', async function (event) {
+      const cancelButton = event.target.closest('.cancel-task');
+      if (cancelButton) {
+        cancelButton.disabled = true;
+        await D.cancelTask(cancelButton.dataset.taskId);
+        return;
+      }
+      const openButton = event.target.closest('.open-folder');
+      if (openButton) {
+        openButton.disabled = true;
+        const { data } = await App.api(
+          `/api/downloads/${openButton.dataset.taskId}/open-folder/`,
+          { method: 'POST' }
+        );
+        openButton.disabled = false;
+        if (!data || !data.ok) {
+          showAlert((data && data.error) || 'Could not open the playlist folder.', 'warning');
+        }
+      }
+    });
+  })();
+</script>
+{% endblock %}

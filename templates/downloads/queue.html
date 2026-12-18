@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Queue &middot; {{ app_name }}{% endblock %}
+{% block heading %}Download queue{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+  <div class="text-muted small">
+    Downloads run in a single controlled worker thread. Queued items start automatically.
+  </div>
+  <button class="btn btn-sm btn-outline-secondary" type="button" id="refresh-btn">
+    <i class="bi bi-arrow-clockwise"></i> Refresh
+  </button>
+</div>
+
+<div id="task-list">
+  <div class="text-muted">Loading…</div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{% static 'js/downloader.js' %}"></script>
+<script>
+  (function () {
+    const App = window.App;
+    const list = document.getElementById('task-list');
+    let timer = null;
+
+    function render(tasks) {
+      if (!tasks || !tasks.length) {
+        list.innerHTML =
+          '<div class="card"><div class="card-body text-muted">No downloads yet. ' +
+          'Start one from the <a href="/video/">video</a> or <a href="/playlist/">playlist</a> page.</div></div>';
+        return;
+      }
+      list.innerHTML = tasks.map((task) => App.renderTaskCard(task, { cancelable: true })).join('');
+    }
+
+    async function refresh() {
+      const { data } = await App.api('/api/queue/');
+      if (data && data.ok) render(data.tasks);
+    }
+
+    function schedule() {
+      if (timer) clearInterval(timer);
+      timer = setInterval(function () {
+        if (!document.hidden) refresh();
+      }, 1500);
+    }
+
+    list.addEventListener('click', async function (event) {
+      const button = event.target.closest('.cancel-task');
+      if (!button) return;
+      button.disabled = true;
+      const { data } = await App.api(`/api/downloads/${button.dataset.taskId}/cancel/`, {
+        method: 'POST',
+      });
+      if (data && data.ok) refresh();
+    });
+
+    document.getElementById('refresh-btn').addEventListener('click', refresh);
+
+    refresh();
+    schedule();
+  })();
+</script>
+{% endblock %}
