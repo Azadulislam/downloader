@@ -19,13 +19,14 @@ import queue
 import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Optional
 
 from django.conf import settings
 from django.db import close_old_connections
 from django.utils import timezone
 
-from downloads.models import Download, DownloadKind, DownloadStatus
+from downloads.models import Download, DownloadStatus
 
 logger = logging.getLogger("downloads")
 
@@ -50,6 +51,7 @@ _IN_FLIGHT_STATUSES = (
 )
 
 INTERRUPTED_MESSAGE = "Interrupted by an application restart before it finished."
+MAX_CONCURRENT_VIDEOS = 3
 
 
 class DownloadTask:
@@ -66,6 +68,8 @@ class DownloadTask:
         total_videos: int = 1,
         quality: str = "",
         format_selector: str = "",
+        concurrency: int = 2,
+        retry_of_id: Optional[int] = None,
         task_id: Optional[str] = None,
     ) -> None:
         self.task_id = task_id or uuid.uuid4().hex
@@ -76,6 +80,8 @@ class DownloadTask:
         self.playlist_title = playlist_title
         self.quality = quality
         self.format_selector = format_selector
+        self.concurrency = min(MAX_CONCURRENT_VIDEOS, max(1, int(concurrency)))
+        self.retry_of_id = retry_of_id
         self.total_videos = max(1, total_videos)
 
         self.status = DownloadStatus.QUEUED
@@ -103,7 +109,15 @@ class DownloadTask:
             for key, value in fields.items():
                 setattr(self, key, value)
 
-    def add_item(self, index: int, *, video_id: str = "", url: str = "", title: str = "") -> None:
+    def add_item(
+        self,
+        index: int,
+        *,
+        video_id: str = "",
+        url: str = "",
+        title: str = "",
+        thumbnail: str = "",
+    ) -> None:
         with self._lock:
             self.items.append(
                 {
@@ -111,8 +125,11 @@ class DownloadTask:
                     "id": video_id,
                     "url": url,
                     "title": title,
+                    "thumbnail": thumbnail,
                     "status": DownloadStatus.QUEUED,
                     "percentage": 0.0,
+                    "speed": None,
+                    "eta": None,
                     "error": "",
                 }
             )
@@ -127,6 +144,23 @@ class DownloadTask:
             for item in self.items:
                 if item["index"] == index:
                     item.update(fields)
+                    self.completed_videos = sum(
+                        candidate["status"] == DownloadStatus.COMPLETED
+                        for candidate in self.items
+                    )
+                    if self.items:
+                        progress = sum(
+                            100.0
+                            if candidate["status"] == DownloadStatus.COMPLETED
+                            else (
+                                float(candidate.get("percentage") or 0.0)
+                                if candidate["status"] == DownloadStatus.DOWNLOADING
+                                else 0.0
+                            )
+                            for candidate in self.items
+                        )
+                        average = progress / len(self.items)
+                        self.percentage = round(min(99.9, average), 1)
                     return
 
     # -- cancellation ------------------------------------------------------
@@ -165,6 +199,8 @@ class DownloadTask:
                 "output_path": self.output_path,
                 "quality": self.quality,
                 "format_selector": self.format_selector,
+                "concurrency": self.concurrency,
+                "retry_of_id": self.retry_of_id,
                 "items": [dict(item) for item in self.items],
                 "created_at": self.created_at,
                 "finished_at": self.finished_at,
@@ -176,18 +212,24 @@ class DownloadManager:
 
     def __init__(self, max_workers: Optional[int] = None) -> None:
         configured = getattr(settings, "DOWNLOAD_MAX_CONCURRENT", 1) or 1
-        self._max_workers = max(1, int(max_workers or configured))
+        self._max_workers = min(MAX_CONCURRENT_VIDEOS, max(1, int(max_workers or configured)))
         self._queue: "queue.Queue[Optional[str]]" = queue.Queue()
         self._tasks: dict[str, DownloadTask] = {}
         self._active_ids: set[str] = set()
         self._workers: list[threading.Thread] = []
         self._lock = threading.RLock()
         self._shutdown = threading.Event()
+        self._video_executor = ThreadPoolExecutor(
+            max_workers=MAX_CONCURRENT_VIDEOS,
+            thread_name_prefix="download-video",
+        )
 
     # -- registration ------------------------------------------------------
     def submit(self, task: DownloadTask) -> DownloadTask:
         """Register and enqueue a task; raise on duplicate active URLs."""
         with self._lock:
+            if self._shutdown.is_set():
+                raise RuntimeError("The download manager is shutting down.")
             duplicate = self._find_active_by_url(task.url)
             if duplicate is not None:
                 raise DuplicateDownloadError(
@@ -198,6 +240,13 @@ class DownloadManager:
         self._queue.put(task.task_id)
         logger.info("Queued task %s (%s) %s", task.task_id, task.kind, task.url)
         return task
+
+    def submit_video(self, function: Any, *args: Any, **kwargs: Any) -> Future[Any]:
+        """Submit one video to the shared, process-wide bounded download pool."""
+        with self._lock:
+            if self._shutdown.is_set():
+                raise RuntimeError("The download manager is shutting down.")
+            return self._video_executor.submit(function, *args, **kwargs)
 
     def _find_active_by_url(self, url: str) -> Optional[DownloadTask]:
         for existing in self._tasks.values():
@@ -291,10 +340,15 @@ class DownloadManager:
     def shutdown(self) -> None:
         """Stop worker threads (used by tests and graceful shutdown)."""
         self._shutdown.set()
+        with self._lock:
+            active_tasks = [self._tasks[task_id] for task_id in self._active_ids if task_id in self._tasks]
+        for task in active_tasks:
+            task.cancel()
         for _ in self._workers:
             self._queue.put(None)
         for worker in self._workers:
-            worker.join(timeout=2.0)
+            worker.join()
+        self._video_executor.shutdown(wait=True, cancel_futures=True)
         self._workers.clear()
 
     # -- recovery ----------------------------------------------------------

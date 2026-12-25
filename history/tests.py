@@ -101,6 +101,8 @@ class HistoryViewTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertTrue(response.json()["ok"])
         self.assertEqual(Download.objects.count(), 2)
+        retry = Download.objects.get(task_id=response.json()["task"]["task_id"])
+        self.assertEqual(retry.retry_of_id, record.pk)
 
     def test_retry_conflict_leaves_no_orphan_record(self):
         """A rejected retry must not leave a persisted (queued) row behind."""

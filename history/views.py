@@ -13,7 +13,7 @@ from core.services import open_service
 from core.services.request_utils import read_payload
 from downloads.models import Download, DownloadKind, DownloadStatus
 from downloads.services import download_service, paths as path_service
-from downloads.services.download_manager import DuplicateDownloadError, get_manager
+from downloads.services.download_manager import DuplicateDownloadError
 
 logger = logging.getLogger("downloads")
 
@@ -51,44 +51,11 @@ def history_page(request: HttpRequest) -> HttpResponse:
 def retry_download(request: HttpRequest, pk: int) -> JsonResponse:
     """Create a new download task based on a history record."""
     record = get_object_or_404(Download, pk=pk)
-    audio_only = record.quality == "Audio only"
-
-    payload: dict[str, object] = {
-        "kind": record.kind,
-        "url": record.url,
-        "output_dir": record.output_directory,
-        "format_mode": "selector",
-        "selector": record.format_selector,
-        "audio_only": audio_only,
-        "quality_label": record.quality,
-        "title": record.title,
-        "playlist_title": record.playlist_title,
-    }
-
-    # Playlists retry into the folder they were originally saved in instead of
-    # creating a second "Title (2)" folder.
-    if record.kind == DownloadKind.PLAYLIST:
-        if record.output_directory:
-            payload["reuse_folder"] = True
-        # For playlists with recorded failures, retry only the failed videos.
-        failed = record.get_failed_items()
-        retryable = [item for item in failed if item.get("url")]
-        if retryable:
-            payload["videos"] = retryable
-
     try:
-        task = download_service.build_task(payload, kind=record.kind)
+        task = download_service.retry_record(record)
     except download_service.TaskRequestError as exc:
         return JsonResponse({"ok": False, "error": str(exc)}, status=400)
-
-    # Persist before enqueueing so the record exists before the worker thread can
-    # touch it (the worker only updates this row, avoiding an insert race).
-    download_service.persist_task(task)
-
-    try:
-        get_manager().submit(task)
     except DuplicateDownloadError as exc:
-        Download.objects.filter(task_id=task.task_id).delete()
         return JsonResponse({"ok": False, "error": str(exc)}, status=409)
 
     return JsonResponse({"ok": True, "task": task.to_dict()}, status=201)

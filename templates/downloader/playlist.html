@@ -68,6 +68,17 @@
             Analyse a playlist to see where its videos will be saved.
           </div>
         </div>
+        <div class="col-md-6">
+          <label class="form-label" for="concurrency-select">Concurrent downloads</label>
+          <select class="form-select" id="concurrency-select">
+            <option value="1">1 Concurrent Download</option>
+            <option value="2" selected>2 Concurrent Downloads</option>
+            <option value="3">3 Concurrent Downloads</option>
+          </select>
+          <div class="setup-hint mt-1">
+            Controls how many videos from this playlist download simultaneously (maximum 3).
+          </div>
+        </div>
       </div>
     </div>
     <div class="card-footer d-flex flex-wrap gap-2">
@@ -282,6 +293,7 @@
           url: current.webpage_url,
           output_dir: document.getElementById('output-dir').value,
           playlist_title: current.title,
+          concurrency: Number(document.getElementById('concurrency-select').value),
         });
       } catch (err) {
         showAlert(err.message, 'warning');

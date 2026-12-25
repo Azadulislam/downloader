@@ -1,7 +1,7 @@
 // Shared front-end helpers: CSRF handling, JSON API calls and task rendering.
 window.App = (function () {
   const STATUS_META = {
-    queued: { label: 'Queued', cls: 'text-bg-secondary' },
+    queued: { label: 'Pending', cls: 'text-bg-secondary' },
     downloading: { label: 'Downloading', cls: 'text-bg-primary' },
     processing: { label: 'Processing', cls: 'text-bg-info' },
     completed: { label: 'Completed', cls: 'text-bg-success' },
@@ -104,7 +104,10 @@ window.App = (function () {
     const meta = [];
     if (task.speed) meta.push(`<i class="bi bi-speedometer2"></i> ${escapeHtml(task.speed)}`);
     if (task.eta) meta.push(`<i class="bi bi-hourglass-split"></i> ETA ${escapeHtml(task.eta)}`);
-    if (task.total_videos > 1) meta.push(`${task.completed_videos}/${task.total_videos} videos`);
+    if (task.kind === 'playlist') {
+      meta.push(`${task.total_videos} videos`);
+      meta.push(`${task.concurrency || 2} concurrent`);
+    }
     if (task.current_video && task.current_video.title) {
       meta.push(`Now: ${escapeHtml(task.current_video.title)}`);
     }
@@ -126,17 +129,49 @@ window.App = (function () {
       html += '<div class="mt-2" style="max-height:240px;overflow:auto">';
       html += task.items
         .map(
-          (item) => `
-        <div class="d-flex align-items-center gap-2 small py-1 border-bottom border-secondary-subtle">
-          <span class="text-muted" style="width:2.2rem">${item.index}.</span>
-          <span class="flex-grow-1 text-truncate">${escapeHtml(item.title || item.url)}</span>
-          ${
-            item.status === 'downloading' && item.percentage
-              ? `<span class="text-muted">${Number(item.percentage).toFixed(0)}%</span>`
-              : ''
+          (item) => {
+            const percent = Math.max(0, Math.min(100, Number(item.percentage) || 0));
+            const image = item.thumbnail
+              ? `<img src="${escapeHtml(item.thumbnail)}" alt="" class="rounded flex-shrink-0" style="width:64px;height:40px;object-fit:cover">`
+              : '';
+            const speedEta = [item.speed, item.eta ? `ETA ${item.eta}` : '']
+              .filter(Boolean)
+              .map(escapeHtml)
+              .join(' · ');
+            const canRetry =
+              item.status === 'failed' &&
+              ['completed', 'failed', 'cancelled'].includes(task.status);
+            const retrySelection = opts.retrySelectable && canRetry
+              ? `<input class="form-check-input retry-selection mt-1" type="checkbox"
+                   aria-label="Select ${escapeHtml(item.title || 'failed playlist video')} for retry"
+                   data-task-id="${escapeHtml(task.task_id)}"
+                   data-item-index="${escapeHtml(item.index)}">`
+              : '';
+            return `
+        <div class="d-flex align-items-start gap-2 small py-2 border-bottom border-secondary-subtle">
+          ${retrySelection}
+          <span class="text-muted pt-1" style="width:2.2rem">${escapeHtml(item.index)}.</span>
+          ${image}
+          <div class="flex-grow-1 min-w-0">
+            <div class="d-flex justify-content-between align-items-start gap-2">
+              <span class="text-truncate">${escapeHtml(item.title || item.url)}</span>
+              ${statusBadge(item.status)}
+            </div>
+            <div class="progress mt-1" style="height:6px" role="progressbar"
+                 aria-valuenow="${percent}" aria-valuemin="0" aria-valuemax="100">
+              <div class="progress-bar${item.status === 'downloading' ? ' progress-bar-striped progress-bar-animated' : ''}"
+                   style="width:${percent}%"></div>
+            </div>
+            <div class="d-flex justify-content-between gap-2 mt-1">
+              <span class="text-muted">${percent.toFixed(0)}%${speedEta ? ' · ' + speedEta : ''}</span>
+              ${canRetry ? `<button type="button" class="btn btn-sm btn-outline-primary py-0 retry-playlist-item"
+                data-task-id="${escapeHtml(task.task_id)}" data-item-index="${escapeHtml(item.index)}">
+                <i class="bi bi-arrow-repeat"></i> Retry</button>` : ''}
+            </div>
+            ${item.error ? `<div class="text-danger mt-1">${escapeHtml(item.error)}</div>` : ''}
+          </div>
+        </div>`;
           }
-          ${statusBadge(item.status)}
-        </div>`
         )
         .join('');
       html += '</div>';
@@ -152,6 +187,23 @@ window.App = (function () {
             task.task_id
           )}"><i class="bi bi-x-circle"></i> Cancel</button>`
         : '';
+    const hasFailedPlaylistItems =
+      task.kind === 'playlist' &&
+      (task.items || []).some(
+        (item) => item.status === 'failed' && item.url && ['completed', 'failed', 'cancelled'].includes(task.status)
+      );
+    const canRetryWholeTask =
+      opts.retrySelectable &&
+      !hasFailedPlaylistItems &&
+      ['failed', 'cancelled'].includes(task.status);
+    const retrySelection = canRetryWholeTask
+      ? `<label class="d-inline-flex align-items-center gap-2 small mt-3">
+           <input class="form-check-input retry-selection" type="checkbox"
+                  aria-label="Select ${escapeHtml(taskTitle(task))} for retry"
+                  data-task-id="${escapeHtml(task.task_id)}">
+           Retry this download
+         </label>`
+      : '';
     const created = task.created_at ? new Date(task.created_at * 1000).toLocaleString() : '';
     return `
       <div class="card mb-3" data-task-id="${escapeHtml(task.task_id)}">
@@ -166,6 +218,7 @@ window.App = (function () {
             <div class="text-end text-nowrap">${statusBadge(task.status)}${cancel}</div>
           </div>
           ${progressSection(task)}
+          ${retrySelection}
         </div>
       </div>`;
   }

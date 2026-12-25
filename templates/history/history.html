@@ -106,7 +106,7 @@
                   <i class="bi bi-folder2-open"></i>
                 </button>
               {% endif %}
-              {% if record.status == 'failed' or record.status == 'cancelled' %}
+              {% if record.status == 'failed' or record.status == 'cancelled' or record.failed_items %}
                 <button class="btn btn-sm btn-outline-primary" type="button" data-action="retry"
                         data-pk="{{ record.pk }}" title="Retry">
                   <i class="bi bi-arrow-repeat"></i>

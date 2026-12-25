@@ -44,6 +44,14 @@ class Download(models.Model):
         default=DownloadStatus.QUEUED,
         db_index=True,
     )
+    concurrency = models.PositiveSmallIntegerField(default=2)
+    retry_of = models.ForeignKey(
+        "self",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="retries",
+    )
     total_videos = models.PositiveIntegerField(default=1)
     completed_videos = models.PositiveIntegerField(default=0)
     error_message = models.TextField(blank=True, default="")

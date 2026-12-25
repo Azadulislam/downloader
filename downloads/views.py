@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 
 from django.http import HttpRequest, HttpResponse, JsonResponse
-from django.shortcuts import render
+from django.db.models import Q
+from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET, require_POST
 
 from core.services import open_service
 from core.services.request_utils import read_payload
-from downloads.models import Download
+from downloads.models import Download, DownloadStatus
 from downloads.services import download_service, paths as path_service
 from downloads.services.download_manager import DuplicateDownloadError, get_manager
 
@@ -75,10 +76,80 @@ def cancel_download(request: HttpRequest, task_id: str) -> JsonResponse:
     )
 
 
+@require_POST
+def retry_playlist_item(request: HttpRequest, task_id: str, item_index: int) -> JsonResponse:
+    """Retry one failed playlist item from the queue."""
+    record = get_object_or_404(Download, task_id=task_id)
+    try:
+        task = download_service.retry_record(record, item_index=item_index)
+    except download_service.TaskRequestError as exc:
+        return JsonResponse({"ok": False, "error": str(exc)}, status=400)
+    except DuplicateDownloadError as exc:
+        return JsonResponse({"ok": False, "error": str(exc)}, status=409)
+    return JsonResponse({"ok": True, "task": task.to_dict()}, status=201)
+
+
+@require_POST
+def retry_selected(request: HttpRequest) -> JsonResponse:
+    """Queue retries for selected failed tasks and failed playlist items."""
+    selections = read_payload(request).get("tasks")
+    if not isinstance(selections, list) or not selections:
+        return JsonResponse({"ok": False, "error": "Select at least one failed download to retry."}, status=400)
+    if len(selections) > 500:
+        return JsonResponse({"ok": False, "error": "Too many downloads selected (maximum 500)."}, status=400)
+
+    results = []
+    for selection in selections:
+        if not isinstance(selection, dict):
+            results.append({"ok": False, "error": "Invalid selection."})
+            continue
+        task_id = selection.get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            results.append({"ok": False, "error": "Invalid download task."})
+            continue
+        record = Download.objects.filter(task_id=task_id).first()
+        if record is None:
+            results.append({"task_id": task_id, "ok": False, "error": "Download record not found."})
+            continue
+
+        item_indices = selection.get("item_indices")
+        if item_indices is not None and (
+            not isinstance(item_indices, list)
+            or not item_indices
+            or any(not isinstance(index, int) or isinstance(index, bool) for index in item_indices)
+        ):
+            results.append({"task_id": task_id, "ok": False, "error": "Invalid playlist video selection."})
+            continue
+
+        try:
+            task = download_service.retry_record(record, item_indices=item_indices)
+        except download_service.TaskRequestError as exc:
+            results.append({"task_id": task_id, "ok": False, "error": str(exc)})
+        except DuplicateDownloadError as exc:
+            results.append({"task_id": task_id, "ok": False, "error": str(exc)})
+        else:
+            results.append({"task_id": task_id, "ok": True, "retry_task_id": task.task_id})
+
+    return JsonResponse(
+        {
+            "ok": True,
+            "results": results,
+            "queued_count": sum(1 for result in results if result["ok"]),
+        }
+    )
+
+
 @require_GET
 def queue_list(request: HttpRequest) -> JsonResponse:
     """Return all in-process tasks (queued, downloading and just finished)."""
-    return JsonResponse({"ok": True, "tasks": get_manager().list_tasks()})
+    tasks = get_manager().list_tasks()
+    known_ids = {task["task_id"] for task in tasks}
+    records = Download.objects.filter(
+        Q(status=DownloadStatus.FAILED) | Q(failed_items__gt="")
+    )
+    records = records.exclude(task_id__in=known_ids).order_by("-created_at")[:500]
+    tasks.extend(_record_to_dict(record) for record in records)
+    return JsonResponse({"ok": True, "tasks": tasks})
 
 
 @require_POST
@@ -125,7 +196,17 @@ def _record_to_dict(record: Download) -> dict[str, object]:
         "output_path": record.output_path,
         "quality": record.quality,
         "format_selector": record.format_selector,
-        "items": [],
+        "concurrency": record.concurrency,
+        "items": [
+            {
+                **item,
+                "status": DownloadStatus.FAILED,
+                "percentage": item.get("percentage") or 0.0,
+                "speed": None,
+                "eta": None,
+            }
+            for item in record.get_failed_items()
+        ],
         "created_at": record.created_at.timestamp(),
         "finished_at": record.completed_at.timestamp() if record.completed_at else None,
     }

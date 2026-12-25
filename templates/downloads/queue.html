@@ -7,13 +7,23 @@
 {% block content %}
 <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
   <div class="text-muted small">
-    Downloads run in a single controlled worker thread. Queued items start automatically.
+    Video downloads share a bounded pool of up to 3 threads. Playlist limits are set when a playlist is queued.
   </div>
-  <button class="btn btn-sm btn-outline-secondary" type="button" id="refresh-btn">
-    <i class="bi bi-arrow-clockwise"></i> Refresh
-  </button>
+  <div class="d-flex align-items-center gap-2">
+    <span id="selection-count" class="small text-muted">0 selected</span>
+    <button class="btn btn-sm btn-outline-secondary" type="button" id="select-failed-btn">
+      Select failed
+    </button>
+    <button class="btn btn-sm btn-primary" type="button" id="retry-selected-btn" disabled>
+      <i class="bi bi-arrow-repeat"></i> Retry selected
+    </button>
+    <button class="btn btn-sm btn-outline-secondary" type="button" id="refresh-btn">
+      <i class="bi bi-arrow-clockwise"></i> Refresh
+    </button>
+  </div>
 </div>
 
+<div id="queue-alert"></div>
 <div id="task-list">
   <div class="text-muted">Loading…</div>
 </div>
@@ -25,21 +35,56 @@
   (function () {
     const App = window.App;
     const list = document.getElementById('task-list');
+    const alertBox = document.getElementById('queue-alert');
+    const selectionCount = document.getElementById('selection-count');
+    const retryButton = document.getElementById('retry-selected-btn');
+    const selected = new Set();
     let timer = null;
+
+    function selectionKey(input) {
+      return `${input.dataset.taskId}\u0000${input.dataset.itemIndex || ''}`;
+    }
+
+    function updateSelectionControls() {
+      const count = list.querySelectorAll('.retry-selection:checked').length;
+      selectionCount.textContent = `${count} selected`;
+      retryButton.disabled = count === 0;
+    }
+
+    function showAlert(message, type) {
+      alertBox.innerHTML = message
+        ? `<div class="alert alert-${type} py-2">${App.escapeHtml(message)}</div>`
+        : '';
+    }
 
     function render(tasks) {
       if (!tasks || !tasks.length) {
         list.innerHTML =
           '<div class="card"><div class="card-body text-muted">No downloads yet. ' +
           'Start one from the <a href="/video/">video</a> or <a href="/playlist/">playlist</a> page.</div></div>';
+        selected.clear();
+        updateSelectionControls();
         return;
       }
-      list.innerHTML = tasks.map((task) => App.renderTaskCard(task, { cancelable: true })).join('');
+      list.innerHTML = tasks
+        .map((task) => App.renderTaskCard(task, { cancelable: true, retrySelectable: true }))
+        .join('');
+      const available = new Set();
+      list.querySelectorAll('.retry-selection').forEach((input) => {
+        const key = selectionKey(input);
+        available.add(key);
+        input.checked = selected.has(key);
+      });
+      selected.forEach((key) => {
+        if (!available.has(key)) selected.delete(key);
+      });
+      updateSelectionControls();
     }
 
     async function refresh() {
       const { data } = await App.api('/api/queue/');
       if (data && data.ok) render(data.tasks);
+      else showAlert((data && data.error) || 'Could not load the download queue.', 'danger');
     }
 
     function schedule() {
@@ -51,12 +96,96 @@
 
     list.addEventListener('click', async function (event) {
       const button = event.target.closest('.cancel-task');
-      if (!button) return;
-      button.disabled = true;
-      const { data } = await App.api(`/api/downloads/${button.dataset.taskId}/cancel/`, {
-        method: 'POST',
+      if (button) {
+        button.disabled = true;
+        const { data } = await App.api(`/api/downloads/${button.dataset.taskId}/cancel/`, {
+          method: 'POST',
+        });
+        if (data && data.ok) refresh();
+        else showAlert((data && data.error) || 'Could not cancel this download.', 'danger');
+        return;
+      }
+
+      const retryButton = event.target.closest('.retry-playlist-item');
+      if (!retryButton) return;
+      retryButton.disabled = true;
+      const { data } = await App.api(
+        `/api/downloads/${retryButton.dataset.taskId}/retry/${retryButton.dataset.itemIndex}/`,
+        { method: 'POST' }
+      );
+      if (!data || !data.ok) {
+        retryButton.disabled = false;
+        showAlert((data && data.error) || 'Could not retry this playlist video.', 'danger');
+        return;
+      }
+      showAlert('Retry queued. The playlist task is now on the queue.', 'success');
+      refresh();
+    });
+
+    list.addEventListener('change', function (event) {
+      const input = event.target.closest('.retry-selection');
+      if (!input) return;
+      const key = selectionKey(input);
+      if (input.checked) selected.add(key);
+      else selected.delete(key);
+      updateSelectionControls();
+    });
+
+    document.getElementById('select-failed-btn').addEventListener('click', function () {
+      const inputs = Array.from(list.querySelectorAll('.retry-selection'));
+      const shouldSelect = inputs.some((input) => !input.checked);
+      inputs.forEach((input) => {
+        input.checked = shouldSelect;
+        const key = selectionKey(input);
+        if (shouldSelect) selected.add(key);
+        else selected.delete(key);
       });
-      if (data && data.ok) refresh();
+      updateSelectionControls();
+    });
+
+    retryButton.addEventListener('click', async function () {
+      const grouped = new Map();
+      list.querySelectorAll('.retry-selection:checked').forEach((input) => {
+        const taskId = input.dataset.taskId;
+        if (!grouped.has(taskId)) grouped.set(taskId, { task_id: taskId, item_indices: [] });
+        if (input.dataset.itemIndex) grouped.get(taskId).item_indices.push(Number(input.dataset.itemIndex));
+      });
+      const tasks = Array.from(grouped.values()).map((task) => {
+        if (!task.item_indices.length) delete task.item_indices;
+        return task;
+      });
+      if (!tasks.length) return;
+
+      retryButton.disabled = true;
+      const { data } = await App.api('/api/downloads/retry-selected/', {
+        method: 'POST',
+        data: { tasks },
+      });
+      if (!data || !data.ok) {
+        showAlert((data && data.error) || 'Could not retry the selected downloads.', 'danger');
+        updateSelectionControls();
+        return;
+      }
+
+      const failures = (data.results || []).filter((result) => !result.ok);
+      (data.results || []).forEach((result) => {
+        if (result.ok) {
+          Array.from(selected).forEach((key) => {
+            if (key.startsWith(`${result.task_id}\u0000`)) selected.delete(key);
+          });
+        }
+      });
+      if (failures.length) {
+        showAlert(
+          `${data.queued_count} retry task(s) queued. ${failures
+            .map((result) => result.error)
+            .join(' ')}`,
+          data.queued_count ? 'warning' : 'danger'
+        );
+      } else {
+        showAlert(`${data.queued_count} retry task(s) queued.`, 'success');
+      }
+      await refresh();
     });
 
     document.getElementById('refresh-btn').addEventListener('click', refresh);

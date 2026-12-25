@@ -6,6 +6,7 @@ import json
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -212,6 +213,37 @@ class FormatOptionTests(TestCase):
         self.assertIn("+", selector)
 
 
+class PlaylistConcurrencyRequestTests(TempRootMixin, TestCase):
+    PLAYLIST_URL = "https://www.youtube.com/playlist?list=PLtest123"
+
+    def test_default_and_supported_concurrency_values(self):
+        for value in (None, "1", "2", "3"):
+            payload = {
+                "kind": "playlist",
+                "url": self.PLAYLIST_URL,
+                "output_dir": str(self.root),
+                "format_mode": "preset",
+                "preset": "best",
+            }
+            if value is not None:
+                payload["concurrency"] = value
+            task = download_service.build_task(payload)
+            self.assertEqual(task.concurrency, int(value) if value is not None else 2)
+
+    def test_concurrency_above_three_is_rejected(self):
+        with self.assertRaises(download_service.TaskRequestError):
+            download_service.build_task(
+                {
+                    "kind": "playlist",
+                    "url": self.PLAYLIST_URL,
+                    "output_dir": str(self.root),
+                    "format_mode": "preset",
+                    "preset": "best",
+                    "concurrency": "4",
+                }
+            )
+
+
 class PlaylistProgressHookTests(TestCase):
     """A playlist must expose progress of the individual video in flight."""
 
@@ -240,6 +272,51 @@ class PlaylistProgressHookTests(TestCase):
             {"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100}
         )
         self.assertEqual(task.items[0]["percentage"], 0.0)
+
+    def test_concurrent_hooks_keep_each_videos_progress_independent(self):
+        task = self._playlist_task()
+        first = download_service._make_progress_hook(task, 1)
+        second = download_service._make_progress_hook(task, 2)
+        barrier = threading.Barrier(2)
+
+        def update(hook, data):
+            barrier.wait(timeout=2)
+            for _ in range(20):
+                hook(data)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            left = executor.submit(
+                update,
+                first,
+                {
+                    "status": "downloading",
+                    "downloaded_bytes": 25,
+                    "total_bytes": 100,
+                    "speed": 1024,
+                    "eta": 10,
+                },
+            )
+            right = executor.submit(
+                update,
+                second,
+                {
+                    "status": "downloading",
+                    "downloaded_bytes": 75,
+                    "total_bytes": 100,
+                    "speed": 2048,
+                    "eta": 5,
+                },
+            )
+            left.result(timeout=3)
+            right.result(timeout=3)
+
+        self.assertEqual(task.items[0]["percentage"], 25.0)
+        self.assertEqual(task.items[0]["speed"], "1.0 KB/s")
+        self.assertEqual(task.items[0]["eta"], "10s")
+        self.assertEqual(task.items[1]["percentage"], 75.0)
+        self.assertEqual(task.items[1]["speed"], "2.0 KB/s")
+        self.assertEqual(task.items[1]["eta"], "5s")
+        self.assertEqual(task.percentage, 50.0)
 
     def test_hook_aborts_when_task_is_cancelled(self):
         task = self._playlist_task()
@@ -508,6 +585,214 @@ class DownloadViewTests(TempRootMixin, TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["ok"])
 
+    def test_queue_lists_failed_records_after_manager_restart(self):
+        record = Download.objects.create(
+            task_id="failed-playlist",
+            kind=DownloadKind.PLAYLIST,
+            url="https://www.youtube.com/playlist?list=PLtest123",
+            status=DownloadStatus.FAILED,
+            total_videos=2,
+            concurrency=3,
+        )
+        record.set_failed_items(
+            [
+                {
+                    "index": "2",
+                    "url": "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                    "title": "Failed video",
+                    "thumbnail": "https://example.test/thumb.jpg",
+                    "error": "Network interrupted",
+                }
+            ]
+        )
+        record.save()
+
+        task = next(
+            item
+            for item in self.client.get(reverse("downloads:queue_list")).json()["tasks"]
+            if item["task_id"] == record.task_id
+        )
+
+        self.assertEqual(task["concurrency"], 3)
+        self.assertEqual(task["items"][0]["status"], DownloadStatus.FAILED)
+        self.assertEqual(task["items"][0]["thumbnail"], "https://example.test/thumb.jpg")
+
+    def test_queue_retry_creates_a_linked_task_for_one_failed_video(self):
+        record = Download.objects.create(
+            task_id="playlist-retry-source",
+            kind=DownloadKind.PLAYLIST,
+            url="https://www.youtube.com/playlist?list=PLtest123",
+            playlist_title="Retry playlist",
+            output_directory=str(self.root),
+            format_selector="best",
+            quality="Best",
+            status=DownloadStatus.FAILED,
+            concurrency=2,
+        )
+        record.set_failed_items(
+            [
+                {
+                    "index": "2",
+                    "url": "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                    "title": "Failed video",
+                    "error": "Network interrupted",
+                }
+            ]
+        )
+        record.save()
+
+        response = self._post(
+            reverse("downloads:retry_playlist_item", args=[record.task_id, 2]),
+            {},
+        )
+
+        self.assertEqual(response.status_code, 201)
+        retry = Download.objects.get(task_id=response.json()["task"]["task_id"])
+        self.assertEqual(retry.retry_of_id, record.pk)
+        self.assertEqual(retry.kind, DownloadKind.PLAYLIST)
+        self.assertEqual(retry.concurrency, 2)
+        self.assertEqual(Download.objects.count(), 2)
+
+    def test_queue_retry_selected_enqueues_multiple_failed_items_and_tasks(self):
+        playlist = Download.objects.create(
+            task_id="playlist-retry-multiple",
+            kind=DownloadKind.PLAYLIST,
+            url="https://www.youtube.com/playlist?list=PLtest123",
+            playlist_title="Retry playlist",
+            output_directory=str(self.root),
+            format_selector="best",
+            quality="Best",
+            status=DownloadStatus.FAILED,
+            concurrency=2,
+        )
+        playlist.set_failed_items(
+            [
+                {"index": 1, "url": VIDEO_URL, "title": "First failed", "error": "Network"},
+                {
+                    "index": 3,
+                    "url": "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                    "title": "Second failed",
+                    "error": "Unavailable",
+                },
+            ]
+        )
+        playlist.save()
+        video = Download.objects.create(
+            task_id="video-retry-multiple",
+            kind=DownloadKind.VIDEO,
+            url="https://www.youtube.com/watch?v=M7lc1UVf-VE",
+            output_directory=str(self.root),
+            format_selector="best",
+            quality="Best",
+            status=DownloadStatus.FAILED,
+        )
+
+        queued_tasks = []
+        with mock.patch.object(
+            DownloadManager,
+            "submit",
+            autospec=True,
+            side_effect=lambda manager, task: queued_tasks.append(task),
+        ):
+            response = self._post(
+                reverse("downloads:retry_selected"),
+                {
+                    "tasks": [
+                        {"task_id": playlist.task_id, "item_indices": [3, 1]},
+                        {"task_id": video.task_id},
+                    ]
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["queued_count"], 2)
+        retries = list(Download.objects.filter(retry_of__in=[playlist, video]).order_by("retry_of_id"))
+        self.assertEqual(len(retries), 2)
+        playlist_retry = next(record for record in retries if record.retry_of_id == playlist.pk)
+        self.assertEqual(playlist_retry.total_videos, 2)
+        playlist_task = next(task for task in queued_tasks if task.retry_of_id == playlist.pk)
+        self.assertEqual(
+            [video["title"] for video in playlist_task.options["videos"]],
+            ["Second failed", "First failed"],
+        )
+        retry_task = next(
+            item
+            for item in response.json()["results"]
+            if item["task_id"] == playlist.task_id
+        )
+        persisted_playlist_retry = Download.objects.get(task_id=retry_task["retry_task_id"])
+        self.assertEqual(persisted_playlist_retry.total_videos, 2)
+
+    def test_queue_retry_selected_rejects_non_failed_playlist_item(self):
+        record = Download.objects.create(
+            task_id="playlist-retry-stale-selection",
+            kind=DownloadKind.PLAYLIST,
+            url="https://www.youtube.com/playlist?list=PLtest123",
+            status=DownloadStatus.FAILED,
+            output_directory=str(self.root),
+            format_selector="best",
+        )
+        record.set_failed_items(
+            [{"index": 1, "url": VIDEO_URL, "title": "Failed video", "error": "Network"}]
+        )
+        record.save()
+
+        response = self._post(
+            reverse("downloads:retry_selected"),
+            {"tasks": [{"task_id": record.task_id, "item_indices": [2]}]},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["queued_count"], 0)
+        self.assertIn("not marked as failed", response.json()["results"][0]["error"])
+        self.assertEqual(Download.objects.count(), 1)
+
+    def test_queue_retry_rejects_duplicate_active_playlist_retries(self):
+        record = Download.objects.create(
+            task_id="playlist-retry-source-duplicate",
+            kind=DownloadKind.PLAYLIST,
+            url="https://www.youtube.com/playlist?list=PLtest123",
+            playlist_title="Retry playlist",
+            output_directory=str(self.root),
+            format_selector="best",
+            status=DownloadStatus.FAILED,
+        )
+        record.set_failed_items(
+            [
+                {
+                    "index": "1",
+                    "url": "https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                    "title": "Failed video",
+                    "error": "Network interrupted",
+                }
+            ]
+        )
+        record.save()
+        release = threading.Event()
+
+        def blocking_execute(task):
+            release.wait(timeout=5)
+            task.update(status=DownloadStatus.COMPLETED)
+
+        with mock.patch(
+            "downloads.services.download_service.execute_task",
+            side_effect=blocking_execute,
+        ):
+            first = self._post(
+                reverse("downloads:retry_playlist_item", args=[record.task_id, 1]),
+                {},
+            )
+            self.assertEqual(first.status_code, 201)
+            self.assertTrue(wait_for(lambda: self.manager.active_count() == 1))
+            second = self._post(
+                reverse("downloads:retry_playlist_item", args=[record.task_id, 1]),
+                {},
+            )
+            self.assertEqual(second.status_code, 409)
+            release.set()
+
+        self.assertEqual(Download.objects.count(), 2)
+
     def test_output_dirs_endpoint(self):
         (self.root / "clips").mkdir()
         response = self.client.get(reverse("downloads:output_dirs"))
@@ -621,6 +906,17 @@ class PlaylistExecutionTests(TempRootMixin, TestCase):
 
     PLAYLIST_URL = "https://www.youtube.com/playlist?list=PLtest123"
 
+    def setUp(self) -> None:
+        super().setUp()
+        self._previous_manager = manager_module._manager
+        manager_module._manager = DownloadManager(max_workers=2)
+        self.manager = manager_module._manager
+
+    def tearDown(self) -> None:
+        self.manager.shutdown()
+        manager_module._manager = self._previous_manager
+        super().tearDown()
+
     def _fake_download(self, task, url, output_dir, selector, *, item_index=None):
         output_dir.mkdir(parents=True, exist_ok=True)
         path = output_dir / f"video_{item_index}.mp4"
@@ -703,6 +999,135 @@ class PlaylistExecutionTests(TempRootMixin, TestCase):
         folder = Path(record.output_directory)
         self.assertEqual(folder.name, "My Favourite Music")
         self.assertEqual(record.completed_videos, 1)
+
+    def test_requested_limits_control_parallel_video_downloads(self):
+        videos = [
+            {
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "id": video_id,
+                "title": f"Video {index}",
+            }
+            for index, video_id in enumerate(
+                ("aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd", "eeeeeeeeeee", "ffffffffffg"),
+                start=1,
+            )
+        ]
+
+        for limit in (1, 2, 3):
+            active = 0
+            peak = 0
+            active_lock = threading.Lock()
+
+            def concurrent_download(task, url, output_dir, selector, *, item_index=None):
+                nonlocal active, peak
+                with active_lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.03)
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    return f"Video {item_index}", output_dir / f"video_{item_index}.mp4"
+                finally:
+                    with active_lock:
+                        active -= 1
+
+            task = self._build(concurrency=str(limit), videos=videos)
+            with mock.patch.object(
+                download_service, "_download_one", side_effect=concurrent_download
+            ):
+                download_service.execute_task(task)
+
+            self.assertEqual(peak, limit)
+            self.assertEqual(task.status, DownloadStatus.COMPLETED)
+
+    def test_video_failure_does_not_stop_pending_playlist_items(self):
+        videos = [
+            {
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "id": video_id,
+                "title": f"Video {index}",
+            }
+            for index, video_id in enumerate(
+                ("aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"),
+                start=1,
+            )
+        ]
+        started = []
+
+        def download_with_one_failure(task, url, output_dir, selector, *, item_index=None):
+            started.append(item_index)
+            if item_index == 1:
+                raise download_service.TaskFailed("Network interrupted")
+            return f"Video {item_index}", output_dir / f"video_{item_index}.mp4"
+
+        task = self._build(concurrency="2", videos=videos)
+        with mock.patch.object(
+            download_service, "_download_one", side_effect=download_with_one_failure
+        ):
+            download_service.execute_task(task)
+
+        self.assertCountEqual(started, [1, 2, 3, 4])
+        self.assertEqual(task.status, DownloadStatus.COMPLETED)
+        self.assertEqual(task.completed_videos, 3)
+        self.assertEqual(
+            [item["status"] for item in task.items],
+            [
+                DownloadStatus.FAILED,
+                DownloadStatus.COMPLETED,
+                DownloadStatus.COMPLETED,
+                DownloadStatus.COMPLETED,
+            ],
+        )
+        record = Download.objects.get(task_id=task.task_id)
+        self.assertEqual(record.get_failed_items()[0]["index"], 1)
+
+    def test_separate_playlists_share_the_global_three_video_limit(self):
+        videos = [
+            {
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "id": video_id,
+                "title": f"Video {index}",
+            }
+            for index, video_id in enumerate(
+                ("aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"),
+                start=1,
+            )
+        ]
+        active = 0
+        peak = 0
+        active_lock = threading.Lock()
+
+        def concurrent_download(task, url, output_dir, selector, *, item_index=None):
+            nonlocal active, peak
+            with active_lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                time.sleep(0.03)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                return f"Video {item_index}", output_dir / f"video_{item_index}.mp4"
+            finally:
+                with active_lock:
+                    active -= 1
+
+        first = self._build(concurrency="3", videos=videos)
+        second = self._build(
+            url="https://www.youtube.com/playlist?list=PLsecond123",
+            playlist_title="Another playlist",
+            concurrency="3",
+            videos=videos,
+        )
+        with mock.patch.object(
+            download_service, "_download_one", side_effect=concurrent_download
+        ):
+            self.manager.submit(first)
+            self.manager.submit(second)
+            self.assertTrue(wait_for(lambda: first.is_finished and second.is_finished))
+
+        self.assertEqual(peak, 3)
+        self.assertEqual(first.status, DownloadStatus.COMPLETED)
+        self.assertEqual(second.status, DownloadStatus.COMPLETED)
+
 
     def test_reuse_flag_keeps_the_existing_folder(self):
         with mock.patch.object(
