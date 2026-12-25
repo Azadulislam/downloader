@@ -80,7 +80,7 @@ window.App = (function () {
     return task.title || (task.current_video && task.current_video.title) || 'Video';
   }
 
-  function progressSection(task) {
+  function progressSection(task, opts = {}) {
     const finished = ['completed', 'failed', 'cancelled'].includes(task.status);
     const active = ['downloading', 'processing'].includes(task.status);
     // An unknown total must never be rendered as a fabricated "0%": show an
@@ -140,8 +140,10 @@ window.App = (function () {
               .join(' · ');
             const canRetry =
               item.status === 'failed' &&
+              item.url &&
               ['completed', 'failed', 'cancelled'].includes(task.status);
-            const retrySelection = opts.retrySelectable && canRetry
+            const retrySelection =
+              opts.retrySelectable && canRetry
               ? `<input class="form-check-input retry-selection mt-1" type="checkbox"
                    aria-label="Select ${escapeHtml(item.title || 'failed playlist video')} for retry"
                    data-task-id="${escapeHtml(task.task_id)}"
@@ -190,7 +192,10 @@ window.App = (function () {
     const hasFailedPlaylistItems =
       task.kind === 'playlist' &&
       (task.items || []).some(
-        (item) => item.status === 'failed' && item.url && ['completed', 'failed', 'cancelled'].includes(task.status)
+        (item) =>
+          item.status === 'failed' &&
+          item.url &&
+          ['completed', 'failed', 'cancelled'].includes(task.status)
       );
     const canRetryWholeTask =
       opts.retrySelectable &&
@@ -217,7 +222,7 @@ window.App = (function () {
             </div>
             <div class="text-end text-nowrap">${statusBadge(task.status)}${cancel}</div>
           </div>
-          ${progressSection(task)}
+          ${progressSection(task, opts)}
           ${retrySelection}
         </div>
       </div>`;

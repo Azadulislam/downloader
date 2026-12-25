@@ -386,6 +386,8 @@ def retry_record(
         if folder and folder.is_dir():
             payload["output_dir"] = str(folder)
             payload["reuse_folder"] = True
+    elif item_index is not None or item_indices is not None:
+        raise TaskRequestError("Individual videos cannot be selected from this download.")
 
     task = build_task(payload, kind=record.kind)
     task.retry_of_id = record.pk
